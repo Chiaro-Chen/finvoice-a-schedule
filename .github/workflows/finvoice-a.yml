@@ -1,0 +1,22 @@
+name: Finance Voice A and A2 parallel research
+on:
+  schedule:
+    - cron: '0 22 * * 0-4' # Taipei 06:00 Monday-Friday; server checks official calendar
+    - cron: '0,15,30,45 7-15 * * 1-5' # Taipei 15:00-23:45; retry official publication, stop after success
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: finance-voice-official-a
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FINVOICE_A_EXECUTOR_ID: ${{ secrets.FINVOICE_A_EXECUTOR_ID }}
+      FINVOICE_A_EXECUTOR_KEY: ${{ secrets.FINVOICE_A_EXECUTOR_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download verified regular-session data and run A and A2 paired partitions
+        run: python3 a-runner.py
