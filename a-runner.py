@@ -79,19 +79,44 @@ def verify_pair_ticks(date,code):
   call('putPairTicks',date=date,code=code,sourceSha256=sha,part=part,rows=selected[start:start+2000])
  call('finishPairTicks',date=date,code=code,sourceSha256=sha,expectedTicks=len(selected))
 
-def main():
- status=call('aStatus');pair=call('pairStatus');today=status['today'];hour=int(datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime('%H'))
- if not status['isTradingDate'] and not status.get('pendingVerificationDates') and not pair['pending']:print('Verified non-trading date; no model run.');return
- if hour<6 or 9<=hour<15:print('Not a generation/verification window; no retrospective plan.');return
- if hour>=15 and status['todayVerified'] and not status.get('pendingVerificationDates') and not pair['pending']:print('All due partitions already verified; retained.');return
- dates=status['calendarDates'];needed=today if hour>=15 else status['previous'];first=min(p['latest']for p in status['products'].values());pending=[d for d in dates if first<d<=needed]
- if len(pending)>10:raise RuntimeError('More than ten missing trading dates; owner backfill required')
- for date in pending:
+TAIPEI=datetime.timezone(datetime.timedelta(hours=8))
+def generation_target(status,now):
+ today=now.date().isoformat();clock=now.strftime('%H:%M')
+ if status['today']!=today:raise RuntimeError('Server/runner date mismatch')
+ if not status.get('calendarVerified') or status.get('calendarThrough','')<today:raise RuntimeError('Official calendar incomplete')
+ dates=status['calendarDates']
+ if status['isTradingDate']:
+  return (today,'scheduled-0600') if '06:00'<=clock<'08:45' else (None,None)
+ future=[d for d in dates if d>today]
+ if clock<'06:00' or not future:return None,None
+ target=min(future)
+ if target>status['calendarThrough']:raise RuntimeError('Next official trading date unverified')
+ return target,'advance-nontrading-day'
+
+def ingest_through(status,needed):
+ dates=status['calendarDates'];first=min(p['latest'] for p in status['products'].values());missing=[d for d in dates if first<d<=needed]
+ if len(missing)>10:raise RuntimeError('More than ten missing trading dates; owner backfill required')
+ for date in missing:
   current=call('aStatus');codes=[c for c in CODES if current['products'][c]['latest']<date]
   if codes:ingest(date,codes)
- if hour<9 and status['isTradingDate']:
-  call('generateA',date=today,mode='scheduled-0600')
-  if today>=pair['startDate']:call('generatePair',date=today,mode='scheduled-0600')
+
+def main(now=None):
+ status=call('aStatus');now=now or datetime.datetime.now(TAIPEI);target,mode=generation_target(status,now);clock=now.strftime('%H:%M');today=status['today']
+ if target:
+  pair=call('pairStatus',date=target)
+  if not(pair.get('targetSealed') and pair.get('targetASealed')):
+   earlier=[d for d in status['calendarDates'] if d<target]
+   if not earlier:raise RuntimeError('Previous official session missing')
+   ingest_through(status,max(earlier))
+  # One coordinator reuses the immutable A seal and seals eight A/A2 records.
+  # Existing records are read/checked, never regenerated or overwritten.
+  result=call('generatePair',date=target,mode=mode)
+  if result.get('records')!=8:raise RuntimeError('Eight paired plans not confirmed')
+  print('paired_plan: integrity_checked; target_date='+target,flush=True)
+ elif status['isTradingDate'] and clock<'15:00':
+  print('outside_before_open_window: no retrospective generation',flush=True);return
+ if clock>='15:00' and status['isTradingDate']:
+  ingest_through(status,today)
  pending=call('aStatus').get('pendingVerificationDates',[])
  for trade_date in pending:
   for code in CODES:
@@ -101,12 +126,19 @@ def main():
  for job in pending:
   if job['mode']=='minute':call('verifyPairMinute',date=job['date'],code=job['code'])
   else:verify_pair_ticks(job['date'],job['code'])
+
 if __name__=='__main__':
  host='github-actions'if os.getenv('GITHUB_ACTIONS')=='true'else'local-setup-test'
  try:
   if not IDENTITY or not PEM:raise RuntimeError('Required Actions secrets missing')
-  call('aHeartbeat',status='started',host=host);main();call('aHeartbeat',status='succeeded',host=host)
+  call('aHeartbeat',status='started',host=host)
+  for attempt in range(3):
+   try:main();break
+   except Exception:
+    if attempt==2:raise
+    print('research_retry: pending_or_failed; no prices logged',flush=True);time.sleep(15*(attempt+1))
+  call('aHeartbeat',status='succeeded',host=host)
  except Exception as e:
   try:call('aHeartbeat',status='failed',host=host)
   except Exception:pass
-  print('A/A2 research not completed ('+type(e).__name__+'); check Actions secrets and private station-owner status.',file=sys.stderr);sys.exit(1)
+  print('A/A2 task incomplete ('+type(e).__name__+'); inspect private owner status. No plan backfill.',file=sys.stderr);sys.exit(1)
