@@ -1,7 +1,9 @@
 name: Finance Voice A and A2 parallel research
 on:
   schedule:
-    - cron: '0 22 * * 0-4' # Taipei 06:00 Monday-Friday; server checks official calendar
+    - cron: '0,20,40 22,23 * * *' # Taipei 06:00-07:40 daily; Saturday prepares next official trading day
+    - cron: '0,20 0 * * *' # Taipei 08:00/08:20 integrity check and missing-data retry
+    - cron: '10 2,6,10 * * 0,6' # Taipei weekend 10:10/14:10/18:10 pending-data recovery
     - cron: '0,15,30,45 7-15 * * 1-5' # Taipei 15:00-23:45; retry official publication, stop after success
   workflow_dispatch:
 permissions:
@@ -17,6 +19,6 @@ jobs:
       FINVOICE_A_EXECUTOR_ID: ${{ secrets.FINVOICE_A_EXECUTOR_ID }}
       FINVOICE_A_EXECUTOR_KEY: ${{ secrets.FINVOICE_A_EXECUTOR_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Download verified regular-session data and run A and A2 paired partitions
         run: python3 a-runner.py
