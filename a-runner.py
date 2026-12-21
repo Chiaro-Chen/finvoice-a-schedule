@@ -117,15 +117,9 @@ def main(now=None):
   print('outside_before_open_window: no retrospective generation',flush=True);return
  if clock>='15:00' and status['isTradingDate']:
   ingest_through(status,today)
- pending=call('aStatus').get('pendingVerificationDates',[])
- for trade_date in pending:
-  for code in CODES:
-   for lots in [1,2]:call('verifyA',date=trade_date,code=code,lots=lots)
-  call('finalizeA',date=trade_date)
  pending=call('pairStatus')['pending']
  for job in pending:
-  if job['mode']=='minute':call('verifyPairMinute',date=job['date'],code=job['code'])
-  else:verify_pair_ticks(job['date'],job['code'])
+  if job['mode']=='tick':verify_pair_ticks(job['date'],job['code'])
 
 if __name__=='__main__':
  host='github-actions'if os.getenv('GITHUB_ACTIONS')=='true'else'local-setup-test'
