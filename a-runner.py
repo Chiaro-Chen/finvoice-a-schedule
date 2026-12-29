@@ -77,7 +77,8 @@ def verify_pair_ticks(date,code):
  for part,start in enumerate(range(0,len(selected),2000)):
   if part<begun['nextPart']:continue
   call('putPairTicks',date=date,code=code,sourceSha256=sha,part=part,rows=selected[start:start+2000])
- call('finishPairTicks',date=date,code=code,sourceSha256=sha,expectedTicks=len(selected))
+ finished=call('finishPairTicks',date=date,code=code,sourceSha256=sha,expectedTicks=len(selected))
+ if finished.get('verified') is not True:raise RuntimeError('Official tick completion not confirmed')
 
 TAIPEI=datetime.timezone(datetime.timedelta(hours=8))
 def generation_target(status,now):
@@ -86,7 +87,12 @@ def generation_target(status,now):
  if not status.get('calendarVerified') or status.get('calendarThrough','')<today:raise RuntimeError('Official calendar incomplete')
  dates=status['calendarDates']
  if status['isTradingDate']:
-  return (today,'scheduled-0600') if '06:00'<=clock<'08:45' else (None,None)
+  if '06:00'<=clock<'08:45':return today,'scheduled-0600'
+  # Reuse the existing afternoon runs to genuinely seal the next session.
+  # Never generate today's missing plan after its opening time.
+  future=[d for d in dates if today<d<=status['calendarThrough']]
+  if clock>='15:00' and future and all(p['latest']==today for p in status['products'].values()):return min(future),'prior-evening-preparation'
+  return None,None
  future=[d for d in dates if d>today]
  if clock<'06:00' or not future:return None,None
  target=min(future)
@@ -101,25 +107,48 @@ def ingest_through(status,needed):
   if codes:ingest(date,codes)
 
 def main(now=None):
- status=call('aStatus');now=now or datetime.datetime.now(TAIPEI);target,mode=generation_target(status,now);clock=now.strftime('%H:%M');today=status['today']
- if target:
-  pair=call('pairStatus',date=target)
-  if not(pair.get('targetSealed') and pair.get('targetASealed')):
-   earlier=[d for d in status['calendarDates'] if d<target]
-   if not earlier:raise RuntimeError('Previous official session missing')
-   ingest_through(status,max(earlier))
-  # One coordinator reuses the immutable A seal and seals eight A/A2 records.
-  # Existing records are read/checked, never regenerated or overwritten.
-  result=call('generatePair',date=target,mode=mode)
-  if result.get('records')!=8:raise RuntimeError('Eight paired plans not confirmed')
-  print('paired_plan: integrity_checked; target_date='+target,flush=True)
- elif status['isTradingDate'] and clock<'15:00':
-  print('outside_before_open_window: no retrospective generation',flush=True);return
+ status=call('aStatus');now=now or datetime.datetime.now(TAIPEI);clock=now.strftime('%H:%M');today=status['today']
+ # Validate date/calendar before any ingestion. Generation and verification are
+ # independent: a missed generation window must not skip old sealed tick jobs.
+ generation_target(status,now)
+ errors=[]
  if clock>='15:00' and status['isTradingDate']:
-  ingest_through(status,today)
- pending=call('pairStatus')['pending']
+  try:ingest_through(status,today)
+  except Exception:errors.append('source-ingestion')
+  status=call('aStatus')
+ target,mode=generation_target(status,now)
+ plan_status='not_due'
+ if target:
+  try:
+   pair=call('pairStatus',date=target)
+   if not(pair.get('targetSealed') and pair.get('targetASealed')):
+    earlier=[d for d in status['calendarDates'] if d<target]
+    if not earlier:raise RuntimeError('Previous official session missing')
+    if any(p["latest"]<max(earlier) for p in status["products"].values()):ingest_through(status,max(earlier))
+   # One coordinator reuses the immutable A seal and seals eight A/A2 records.
+   # Existing records are read/checked, never regenerated or overwritten.
+   result=call('generatePair',date=target,mode=mode)
+   if result.get('records')!=8 or result.get('skipped'):raise RuntimeError('Eight paired plans not confirmed')
+   readback=call('pairStatus',date=target)
+   if not(readback.get('targetSealed') and readback.get('targetASealed')):raise RuntimeError('Paired plan readback incomplete')
+   plan_status='sealed'
+   print('paired_plan: integrity_checked; target_date='+target,flush=True)
+  except Exception:
+   errors.append('plan-generation');plan_status='blocked'
+ pair=call('pairStatus',date=today)
+ if status['isTradingDate'] and clock>='08:45' and not(pair.get('targetSealed') and pair.get('targetASealed')):
+  if plan_status=='not_due':plan_status='missed'
+  errors.append('today-plan-missing')
+  print('today_plan: missed_before_open_window; no retrospective generation',flush=True)
+ pending=[j for j in pair['pending'] if j['mode']=='tick']
  for job in pending:
-  if job['mode']=='tick':verify_pair_ticks(job['date'],job['code'])
+  try:verify_pair_ticks(job['date'],job['code'])
+  except Exception:errors.append('tick-verification')
+ final=call('pairStatus',date=today)
+ remaining=sum(j['mode']=='tick' for j in final['pending'])
+ # A successful HTTP call or empty/no-op run is not a completed research job.
+ outcome='partial' if errors or remaining or plan_status=='missed' else 'succeeded' if plan_status=='sealed' or pending else 'skipped'
+ return {'outcome':outcome,'date':today,'planDate':target,'planStatus':plan_status,'sourceDate':min(p['latest'] for p in status['products'].values()),'pendingTickJobs':remaining,'verificationStatus':'pending' if remaining else 'complete','failedSteps':sorted(set(errors))}
 
 if __name__=='__main__':
  host='github-actions'if os.getenv('GITHUB_ACTIONS')=='true'else'local-setup-test'
@@ -127,11 +156,13 @@ if __name__=='__main__':
   if not IDENTITY or not PEM:raise RuntimeError('Required Actions secrets missing')
   call('aHeartbeat',status='started',host=host)
   for attempt in range(3):
-   try:main();break
+   try:result=main();break
    except Exception:
     if attempt==2:raise
     print('research_retry: pending_or_failed; no prices logged',flush=True);time.sleep(15*(attempt+1))
-  call('aHeartbeat',status='succeeded',host=host)
+  call('aHeartbeat',status=result['outcome'],host=host,result=result)
+  if result['outcome']=='partial':
+   print('A/A2 incomplete; see owner status. No plan backfill.',file=sys.stderr);sys.exit(1)
  except Exception as e:
   try:call('aHeartbeat',status='failed',host=host)
   except Exception:pass
